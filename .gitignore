@@ -1,0 +1,15 @@
+# venv / caches
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.cache/
+.huggingface/
+# local data artifacts (rebuilt)
+data/index/*
+!data/index/.gitkeep
+# don't commit raw transcripts by default
+data/transcripts/*.json
+!data/transcripts/.gitkeep
+# env
+.env

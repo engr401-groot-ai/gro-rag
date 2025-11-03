@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""
+CLI search over FAISS index.
+
+Usage:
+  python src/search.py --query "UH Mānoa budget" --k 10
+
+Outputs:
+  - Pretty table to console
+  - data/index/last_query.jsonl (top-k rows with alias prefilter flags)
+"""
+from __future__ import annotations
+
+import os
+import re
+from typing import List, Dict, Any
+
+import faiss
+import numpy as np
+import orjson
+import typer
+from rich.console import Console
+from rich.table import Table
+from sentence_transformers import SentenceTransformer
+
+app = typer.Typer(add_completion=False)
+console = Console()
+
+INDEX_PATH = os.path.join("data", "index", "chunks.faiss")
+META_PATH = os.path.join("data", "index", "meta.jsonl")
+LAST_QUERY_PATH = os.path.join("data", "index", "last_query.jsonl")
+MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+
+# Alias regex (case-insensitive); protects short 'UH' with word boundaries.
+alias_pattern = re.compile(
+    r"(" + "|".join(
+        [
+            r"\bUH\b",
+            r"University of Hawai[ʻ']?i(?: at Mānoa| at Hilo)?",
+            r"UH (?:System|Mānoa|Manoa|Hilo|West O[ʻ']?ahu)",
+            r"UH West O[ʻ']?ahu",
+            r"Board of Regents",
+            r"(?:Hawai[ʻ']?i|Kapi[ʻ']?olani|Leeward|Honolulu|Windward|Kaua[ʻ']?i) Community College",
+            r"Maui College",
+            r"University of Hawaii(?: at Manoa| at Hilo)?",
+        ]
+    ) + r")",
+    flags=re.IGNORECASE,
+)
+
+def read_meta(path: str) -> List[Dict[str, Any]]:
+    rows = []
+    with open(path, "rb") as f:
+        for line in f:
+            if line.strip():
+                rows.append(orjson.loads(line))
+    return rows
+
+def alias_prefilter(text: str) -> List[str]:
+    matches = [m.group(0) for m in alias_pattern.finditer(text or "")]
+    # Only keep 'Board of Regents' if UH context appears nearby
+    if matches and any("Board of Regents" in m for m in matches):
+        if not re.search(r"\bUH\b|University of Hawai", text, flags=re.IGNORECASE):
+            matches = [m for m in matches if "Board of Regents" not in m]
+    return matches
+
+@app.command()
+def main(
+    query: str = typer.Option(..., "--query", "-q", help="Search query text."),
+    k: int = typer.Option(10, "--k", "-k", help="Top K results"),
+):
+    if not (os.path.exists(INDEX_PATH) and os.path.exists(META_PATH)):
+        console.print("[red]Missing index/meta. Run src/ingest.py then src/build_index.py[/red]")
+        raise typer.Exit(code=1)
+
+    console.print(f"Loading FAISS index: {INDEX_PATH}")
+    index = faiss.read_index(INDEX_PATH)
+    meta = read_meta(META_PATH)
+    if index.ntotal != len(meta):
+        console.print("[yellow]Warning: index rows != meta rows[/yellow]")
+
+    model = SentenceTransformer(MODEL_NAME)
+    q = model.encode([query], convert_to_numpy=True, normalize_embeddings=True).astype("float32")
+    D, I = index.search(q, min(k, index.ntotal))
+    scores = D[0].tolist()
+    idxs = I[0].tolist()
+
+    table = Table(title=f"Top {len(idxs)} results for: {query}")
+    table.add_column("#", justify="right")
+    table.add_column("Score", justify="right")
+    table.add_column("Hearing", overflow="fold")
+    table.add_column("Start(s)", justify="right")
+    table.add_column("End(s)", justify="right")
+    table.add_column("Alias?", justify="center")
+    table.add_column("Snippet", overflow="fold", max_width=80)
+
+    os.makedirs(os.path.dirname(LAST_QUERY_PATH), exist_ok=True)
+    with open(LAST_QUERY_PATH, "wb") as outf:
+        for rank, (score, idx) in enumerate(zip(scores, idxs), start=1):
+            if idx < 0 or idx >= len(meta):
+                continue
+            m = meta[idx]
+            txt = m.get("text", "")
+            snippet = (txt[:160] + "…") if len(txt) > 160 else txt
+            alias_matches = alias_prefilter(txt)
+            alias_hit = bool(alias_matches)
+            table.add_row(
+                str(rank),
+                f"{score:.3f}",
+                str(m.get("hearing_id", "")),
+                str(m.get("chunk_start_sec", "")),
+                str(m.get("chunk_end_sec", "")),
+                "✅" if alias_hit else "—",
+                snippet,
+            )
+
+            row_out = {
+                "query": query,
+                "rank": rank,
+                "score": float(score),
+                "hearing_id": m.get("hearing_id"),
+                "chunk_start_sec": m.get("chunk_start_sec"),
+                "chunk_end_sec": m.get("chunk_end_sec"),
+                "snippet": snippet,
+                "alias_matches": alias_matches,
+                "alias_hit": alias_hit,
+                "text_len": len(txt),
+            }
+            outf.write(orjson.dumps(row_out))
+            outf.write(b"\n")
+
+    console.print(table)
+    console.print(f"[green]Saved last results -> {LAST_QUERY_PATH}[/green]")
+
+if __name__ == "__main__":
+    app()
